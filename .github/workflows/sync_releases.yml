@@ -39,30 +39,40 @@ jobs:
             }
             console.log(`目标仓库分支：${targetBranch}`);
 
-            // Retry transient upstream asset download failures only.
-            async function downloadWithRetry(asset, attempts = 6) {
+            const matches = (source, dest) => !!dest && dest.state === "uploaded" &&
+              source.size === dest.size && !!source.digest && source.digest === dest.digest;
+
+            // Retry only the rename. A lost PATCH response may still mean GitHub renamed the asset.
+            async function renameWithRetry(staged, asset, attempts = 5) {
+              const ref = { owner: myOwner, repo: myRepo, asset_id: staged.id };
               for (let attempt = 1; ; attempt++) {
                 try {
-                  return await github.rest.repos.getReleaseAsset({
-                    owner: upstreamOwner,
-                    repo: upstreamRepo,
-                    asset_id: asset.id,
-                    headers: { accept: "application/octet-stream" }
+                  if (attempt > 1) {
+                    const { data: current } = await github.rest.repos.getReleaseAsset(ref);
+                    if (!matches(asset, current) || (current.name !== staged.name && current.name !== asset.name)) {
+                      throw new Error("重试时附件已变更：" + asset.name);
+                    }
+                    if (current.name === asset.name) return current;
+                  }
+                  const { data } = await github.rest.repos.updateReleaseAsset({
+                    ...ref, name: asset.name, label: asset.label || undefined
                   });
+                  return data;
                 } catch (error) {
                   const status = error.status || error.response?.status;
+                  const code = error.cause?.cause?.code || error.cause?.code || error.code;
                   const headers = error.response?.headers || {};
                   const rateLimited = status === 403 &&
                     (headers["retry-after"] || headers["x-ratelimit-remaining"] === "0");
-                  const retryable = status === 429 || rateLimited ||
-                    [500, 502, 503, 504].includes(status);
-                  if (!retryable || attempt >= attempts) {
-                    throw new Error(`下载 ${asset.name} 失败（${attempt} 次尝试）：${error.message}`);
-                  }
+                  const networkError = !status && ["UND_ERR_SOCKET", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN"].includes(code);
+                  const retryable = networkError || rateLimited || [408, 429, 500, 502, 503, 504].includes(status);
+                  if (!retryable || attempt >= attempts) throw error;
 
-                  const retryAfter = Number(headers["retry-after"] || 0) * 1000;
-                  const delay = Math.max(retryAfter, Math.min(60000, 2000 * (2 ** (attempt - 1))));
-                  console.log(`[重试 ${attempt}/${attempts - 1}] ${asset.name}：HTTP ${status}，等待 ${Math.ceil(delay / 1000)} 秒`);
+                  const retryAfter = (Number(headers["retry-after"]) || 0) * 1000;
+                  const reset = headers["x-ratelimit-remaining"] === "0"
+                    ? (Number(headers["x-ratelimit-reset"]) || 0) * 1000 - Date.now() : 0;
+                  const delay = Math.max(retryAfter, reset, 2000 * 2 ** (attempt - 1));
+                  console.log(`[改名重试 ${attempt}/${attempts - 1}] ${asset.name}：${code || status}，等待 ${Math.ceil(delay / 1000)} 秒`);
                   await sleep(delay);
                 }
               }
@@ -153,8 +163,6 @@ jobs:
               const config = path.join(tmp, "curl.conf");
               fs.writeFileSync(config, 'header = "Authorization: Bearer ' + process.env.SYNC_TOKEN + '"\n', { mode: 0o600 });
               const file = path.join(tmp, "asset");
-              const matches = (source, dest) => !!dest && dest.state === "uploaded" &&
-                source.size === dest.size && !!source.digest && source.digest === dest.digest;
               try {
 
               for (const asset of upstreamAssets) {
@@ -203,12 +211,9 @@ jobs:
                 if (old) {
                   await github.rest.repos.deleteReleaseAsset({ owner: myOwner, repo: myRepo, asset_id: old.id });
                 }
-                const renamed = await github.rest.repos.updateReleaseAsset({
-                  owner: myOwner, repo: myRepo, asset_id: staged.id,
-                  name: asset.name, label: asset.label || undefined
-                });
-                if (!matches(asset, renamed.data)) throw new Error("最终校验失败：" + asset.name);
-                existingByName.set(asset.name, renamed.data);
+                const renamed = await renameWithRetry(staged, asset);
+                if (renamed.name !== asset.name || !matches(asset, renamed)) throw new Error("最终校验失败：" + asset.name);
+                existingByName.set(asset.name, renamed);
                 existingByName.delete(stagedName);
                 changed = true;
                 console.log("[完成] " + asset.name);
