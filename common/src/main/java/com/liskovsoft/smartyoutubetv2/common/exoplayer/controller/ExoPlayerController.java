@@ -4,6 +4,8 @@ import android.content.Context;
 import android.os.Build;
 import android.os.Build.VERSION;
 
+import androidx.annotation.Nullable;
+
 import com.google.android.exoplayer2.C;
 import com.google.android.exoplayer2.ExoPlaybackException;
 import com.google.android.exoplayer2.Format;
@@ -13,8 +15,10 @@ import com.google.android.exoplayer2.SimpleExoPlayer;
 import com.google.android.exoplayer2.source.MediaSource;
 import com.google.android.exoplayer2.source.MergingMediaSource;
 import com.google.android.exoplayer2.source.TrackGroupArray;
+import com.google.android.exoplayer2.source.dash.manifest.DashManifest;
 import com.google.android.exoplayer2.source.sabr.SabrMediaSource;
 import com.google.android.exoplayer2.source.sabr.manifest.SabrManifest;
+import com.google.android.exoplayer2.source.sabr.manifest.SabrManifestParser;
 import com.google.android.exoplayer2.trackselection.DefaultTrackSelector;
 import com.google.android.exoplayer2.trackselection.TrackSelection;
 import com.google.android.exoplayer2.trackselection.TrackSelectionArray;
@@ -22,6 +26,8 @@ import com.liskovsoft.mediaserviceinterfaces.data.MediaItemFormatInfo;
 import com.liskovsoft.sharedutils.mylogger.Log;
 import com.liskovsoft.smartyoutubetv2.common.BuildConfig;
 import com.liskovsoft.smartyoutubetv2.common.app.models.data.Video;
+import com.liskovsoft.smartyoutubetv2.common.app.models.playback.manager.PlayerConstants;
+import com.liskovsoft.smartyoutubetv2.common.exoplayer.other.LiveEdge;
 import com.liskovsoft.smartyoutubetv2.common.app.models.playback.listener.PlayerEventListener;
 import com.liskovsoft.smartyoutubetv2.common.app.models.playback.ui.LiveStateProvider;
 import com.liskovsoft.smartyoutubetv2.common.exoplayer.ExoMediaSourceFactory;
@@ -44,8 +50,6 @@ import java.util.List;
 
 public class ExoPlayerController implements Player.EventListener, LiveStateProvider {
     private static final String TAG = ExoPlayerController.class.getSimpleName();
-    /** How far from the live edge (in segments) the playback is considered to be on the edge */
-    private static final int SABR_LIVE_EDGE_TOLERANCE_SEGMENTS = 4;
     private final Context mContext;
     private final ExoMediaSourceFactory mMediaSourceFactory;
     private final TrackSelectorManager mTrackSelectorManager;
@@ -54,16 +58,15 @@ public class ExoPlayerController implements Player.EventListener, LiveStateProvi
     private WeakReference<Video> mVideo;
     private final PlayerEventListener mEventListener;
     private SimpleExoPlayer mPlayer;
-    /** Not null only for sabr live streams */
-    private SabrManifest mSabrLiveManifest;
-    /** Sabr live stream without DVR: rewind is forbidden, the playback must always stay on the live edge */
-    private boolean mSabrLiveSeekBlocked;
-    /** Sabr live stream is waiting for the live start position (see {@link #seekToSabrLiveStart()}) */
-    private boolean mSabrLiveStartPending;
     private PlayerView mPlayerView;
     private VolumeBooster mVolumeBooster;
     private boolean mIsEnded;
     private Runnable mOnVideoLoaded;
+    /**
+     * Of the SABR source prepared, null for another source: its streams can be fetched again (see refreshSabr)
+     */
+    @Nullable
+    private SabrManifest mSabrManifest;
 
     public ExoPlayerController(Context context, PlayerEventListener eventListener) {
         PlayerTweaksData playerTweaksData = PlayerTweaksData.instance(context);
@@ -75,6 +78,8 @@ public class ExoPlayerController implements Player.EventListener, LiveStateProvi
 
         mMediaSourceFactory.setTrackErrorFixer(new TrackErrorFixer(mTrackSelectorManager));
         mEventListener = eventListener;
+        // A SABR stream's new session, swapped in while it plays: its formats' streams expire later
+        mMediaSourceFactory.setStreamsRefreshListener(mEventListener::onStreamsRefreshed);
         
         applyShield720pFix();
         VideoTrack.sIsAltPresetsEnabled = playerTweaksData.isAltPresetsEnabled();
@@ -91,14 +96,18 @@ public class ExoPlayerController implements Player.EventListener, LiveStateProvi
     public void openSabr(MediaItemFormatInfo formatInfo) {
         MediaSource mediaSource = mMediaSourceFactory.fromSabrFormatInfo(formatInfo);
         openMediaSource(mediaSource);
+    }
 
-        if (formatInfo.isLive()) {
-            SabrManifest manifest = ((SabrMediaSource) mediaSource).getManifest();
-            mSabrLiveManifest = manifest;
-            // NOTE: DVR flag can be ignored. Streams are rewindable in practice even without it
-            //mSabrLiveSeekBlocked = !formatInfo.isLiveDvrEnabled();
-            mSabrLiveStartPending = true;
-        }
+    /**
+     * The streams of the SABR video playing, fetched again before they expire: the source goes on with them (see
+     * SabrManifestParser#refresh), its buffer plays on
+     *
+     * @return whether they were put in use: not when another source plays, or they don't fit it (e.g. other formats)
+     */
+    public boolean refreshSabr(MediaItemFormatInfo formatInfo) {
+        SabrManifest manifest = mSabrManifest;
+
+        return mPlayer != null && manifest != null && SabrManifestParser.refresh(manifest, formatInfo);
     }
 
     public void openDash(MediaItemFormatInfo formatInfo) {
@@ -138,38 +147,50 @@ public class ExoPlayerController implements Player.EventListener, LiveStateProvi
         openMediaSource(new MergingMediaSource(dashMediaSource, hlsMediaSource));
     }
 
+    public int getProtocol() {
+        if (mPlayer == null) {
+            return PlayerConstants.PROTOCOL_NONE;
+        }
+
+        Object manifest = mPlayer.getCurrentManifest();
+        int protocol;
+
+        if (manifest == null) {
+            protocol = PlayerConstants.PROTOCOL_NONE;
+        } else if (manifest instanceof DashManifest) {
+            protocol = PlayerConstants.PROTOCOL_DASH;
+        } else if (manifest instanceof SabrManifest) {
+            protocol = PlayerConstants.PROTOCOL_SABR;
+        } else {
+            protocol = PlayerConstants.PROTOCOL_HLS;
+        }
+
+        return protocol;
+    }
+
     /**
      * Rewind is forbidden (live stream without DVR)
      */
     @Override
     public boolean isSeekBlocked() {
-        return mSabrLiveSeekBlocked;
+        return false;
     }
 
     /**
-     * Sabr timeline is static (fake long duration). The real end of the live stream is the live edge.
-     * @return live edge position or -1 if not a sabr live stream (or unknown yet)
+     * Sabr timeline is static (fake long duration). The real end of the live stream is the video's live duration (as for DASH).
+     * @return live duration or -1 if unknown
      */
     @Override
     public long getLiveDurationMs() {
-        long liveEdgeMs = mSabrLiveManifest != null ? mSabrLiveManifest.getLiveEdgeMs() : -1;
-        // Skip the fallback duration because SABR uses absolute values for clipped streams
-        if (mSabrLiveManifest != null && !getVideo().isFullLive()) {
-            return liveEdgeMs;
-        }
-        // NOTE: liveEdgeMs could be -1 during initial video loading. Use fallback duration.
-        return liveEdgeMs != -1 ? liveEdgeMs : getVideo() != null ? getVideo().getLiveDurationMs() : -1;
+        return getVideo() != null ? getVideo().getLiveDurationMs() : -1;
     }
 
     @Override
     public long getLiveStartMs() {
-        return mSabrLiveManifest != null ? Math.max(mSabrLiveManifest.getLiveWindowStartMs(), 0) : 0;
+        return 0;
     }
 
     private void openMediaSource(MediaSource mediaSource) {
-        mSabrLiveManifest = null; // set by the sabr live only
-        mSabrLiveSeekBlocked = false;
-        mSabrLiveStartPending = false;
         resetPlayerState(); // fixes occasional video artifacts and problems with quality switching
         setQualityInfo("");
 
@@ -177,6 +198,7 @@ public class ExoPlayerController implements Player.EventListener, LiveStateProvi
         mTrackSelectorManager.invalidate();
         mOnSourceChanged = true;
         mEventListener.onSourceChanged(getVideo());
+        mSabrManifest = mediaSource instanceof SabrMediaSource ? ((SabrMediaSource) mediaSource).getManifest() : null;
         mPlayer.prepare(mediaSource);
     }
 
@@ -193,24 +215,25 @@ public class ExoPlayerController implements Player.EventListener, LiveStateProvi
      * (e.g. 302200 when duration is 302000).
      */
     public void setPositionMs(long positionMs) {
-        if (mSabrLiveSeekBlocked) {
-            long liveEdgeMs = getLiveDurationMs();
-            long toleranceMs = SABR_LIVE_EDGE_TOLERANCE_SEGMENTS * mSabrLiveManifest.getLiveSegmentDurationMs();
-            // Skip the seek when already near the edge (the app sets position periodically)
-            if (liveEdgeMs != -1 && mPlayer != null && liveEdgeMs - mPlayer.getCurrentPosition() > toleranceMs) {
-                Log.d(TAG, "Live stream has no DVR. Moving to the live edge: " + liveEdgeMs);
-                mPlayer.seekTo(liveEdgeMs);
-            }
-            return;
-        }
-
         // NOTE: Url list videos at load stage has undefined (-1) duration
         // NOTE: Avoid to check live streams duration here as ones may have undefined (-1) duration on loading stage.
         if (mPlayer != null && positionMs >= 0) {
             mPlayer.seekTo(positionMs);
-            // When we are dealing with SABR live that doesn't exceed 24 hours in length, we can set the duration right here
-            mSabrLiveStartPending = false;
         }
+    }
+
+    /**
+     * A seek back on a live stream its server plays at one position only (see LiveEdge#isRewindRefused): not made, by this controller
+     * or by the player's controls and the media session, which seek without it (see PlaybackFragment). A SABR source's only: the same
+     * stream's format URLs gave each segment asked for, back to 24 h.
+     *
+     * @param positionMs where to, C.TIME_UNSET for the default position (a live stream's live one)
+     */
+    public boolean isRewindRefused(long positionMs) {
+        SabrManifest manifest = mSabrManifest;
+
+        return mPlayer != null && manifest != null && positionMs != C.TIME_UNSET
+                && LiveEdge.isRewindRefused(manifest.isPinnedToLiveEdge(), positionMs, mPlayer.getCurrentPosition());
     }
 
     public long getDurationMs() {
@@ -231,6 +254,10 @@ public class ExoPlayerController implements Player.EventListener, LiveStateProvi
         long liveDurationMs = getLiveDurationMs();
 
         return liveDurationMs != -1 ? liveDurationMs : duration;
+    }
+
+    public long getBufferedPositionMs() {
+        return mPlayer != null ? mPlayer.getBufferedPosition() : -1;
     }
 
     public void setPlayWhenReady(boolean play) {
@@ -417,10 +444,6 @@ public class ExoPlayerController implements Player.EventListener, LiveStateProvi
         boolean isPlaybackEnded = Player.STATE_ENDED == playbackState && playWhenReady;
         boolean isBuffering = Player.STATE_BUFFERING == playbackState && playWhenReady;
 
-        if (Player.STATE_READY == playbackState && mSabrLiveStartPending) {
-            seekToSabrLiveStart();
-        }
-
         // Fix chapters (seek and play) after playback ends
         if (isPlaybackEnded && mIsEnded) {
             return;
@@ -525,6 +548,20 @@ public class ExoPlayerController implements Player.EventListener, LiveStateProvi
         mOnVideoLoaded = onVideoLoaded;
     }
 
+    public Throwable getUnthrownError() {
+        if (mPlayer == null) {
+            return null;
+        }
+
+        Object manifest = mPlayer.getCurrentManifest();
+
+        if (manifest instanceof SabrManifest) {
+            return ((SabrManifest) manifest).getUnthrownError();
+        }
+
+        return null;
+    }
+
     private void setQualityInfo(String qualityInfoStr) {
         if (mPlayerView != null && qualityInfoStr != null) {
             mPlayerView.setQualityInfo(qualityInfoStr);
@@ -564,6 +601,8 @@ public class ExoPlayerController implements Player.EventListener, LiveStateProvi
     }
 
     private void releasePlayer() {
+        mSabrManifest = null;
+
         if (mPlayer == null) {
             return;
         }
@@ -578,25 +617,5 @@ public class ExoPlayerController implements Player.EventListener, LiveStateProvi
         } finally {
             mPlayer = null;
         }
-    }
-
-    /**
-     * Live head position comes with the first server response (the same one that makes the player ready).
-     * So jump near the live edge as soon as the position is known.
-     */
-    private void seekToSabrLiveStart() {
-        if (mSabrLiveManifest == null || mPlayer == null) {
-            return;
-        }
-
-        // Stream without DVR can't be rewound: start right on the live edge
-        long startPositionMs = mSabrLiveSeekBlocked ? getLiveDurationMs() : mSabrLiveManifest.getLiveStartPositionMs();
-
-        if (startPositionMs == -1) { // not yet. Try on the next event
-            return;
-        }
-
-        mSabrLiveStartPending = false;
-        mPlayer.seekTo(startPositionMs);
     }
 }

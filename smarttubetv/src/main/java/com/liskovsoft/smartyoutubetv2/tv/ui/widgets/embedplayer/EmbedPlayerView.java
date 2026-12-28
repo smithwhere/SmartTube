@@ -256,8 +256,18 @@ public class EmbedPlayerView extends PlayerView implements PlaybackView {
     }
 
     @Override
+    public boolean isEmbedMuted() {
+        return mIsMute;
+    }
+
+    @Override
     public void openSabr(MediaItemFormatInfo formatInfo) {
         mExoPlayerController.openSabr(formatInfo);
+    }
+
+    @Override
+    public boolean refreshSabr(MediaItemFormatInfo formatInfo) {
+        return mExoPlayerController != null && mExoPlayerController.refreshSabr(formatInfo);
     }
 
     @Override
@@ -296,6 +306,11 @@ public class EmbedPlayerView extends PlayerView implements PlaybackView {
     }
 
     @Override
+    public int getProtocol() {
+        return mExoPlayerController.getProtocol();
+    }
+
+    @Override
     public long getPositionMs() {
         return mExoPlayerController.getPositionMs();
     }
@@ -308,6 +323,11 @@ public class EmbedPlayerView extends PlayerView implements PlaybackView {
     @Override
     public long getDurationMs() {
         return mExoPlayerController.getDurationMs();
+    }
+
+    @Override
+    public long getBufferedPositionMs() {
+        return mExoPlayerController.getBufferedPositionMs();
     }
 
     @Override
@@ -480,6 +500,11 @@ public class EmbedPlayerView extends PlayerView implements PlaybackView {
     @Override
     public void setVideoGravity(int gravity) {
         
+    }
+
+    @Override
+    public Throwable getUnthrownError() {
+        return mExoPlayerController.getUnthrownError();
     }
 
     @Override

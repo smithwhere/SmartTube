@@ -12,6 +12,7 @@ import com.liskovsoft.mediaserviceinterfaces.ContentService;
 import com.liskovsoft.mediaserviceinterfaces.MediaItemService;
 import com.liskovsoft.mediaserviceinterfaces.NotificationsService;
 import com.liskovsoft.mediaserviceinterfaces.SignInService;
+import com.liskovsoft.mediaserviceinterfaces.data.MediaItemFormatInfo;
 import com.liskovsoft.mediaserviceinterfaces.data.MediaItemMetadata;
 import com.liskovsoft.sharedutils.helpers.Helpers;
 import com.liskovsoft.smartyoutubetv2.common.app.models.data.Video;
@@ -197,6 +198,11 @@ public abstract class BasePlayerController implements PlayerEventListener {
     }
 
     @Override
+    public void onStreamsRefreshed(MediaItemFormatInfo formatInfo) {
+        // NOP
+    }
+
+    @Override
     public void onPlay() {
         // NOP
     }
@@ -282,6 +288,11 @@ public abstract class BasePlayerController implements PlayerEventListener {
         // NOP
     }
 
+    @Override
+    public void onFormatInfo(MediaItemFormatInfo formatInfo) {
+        // NOP
+    }
+
     protected PlayerData getPlayerData() {
         return PlayerData.instance(getContext());
     }
@@ -360,6 +371,10 @@ public abstract class BasePlayerController implements PlayerEventListener {
 
     protected boolean isEmbedPlayer() {
         return getPlayer() != null && getPlayer().isEmbed();
+    }
+
+    protected boolean isEmbedMuted() {
+        return getPlayer() != null && getPlayer().isEmbedMuted();
     }
 
     protected ScreensaverManager getScreensaverManager() {
